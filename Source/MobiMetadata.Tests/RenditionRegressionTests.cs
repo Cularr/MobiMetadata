@@ -6,6 +6,31 @@ namespace MobiMetadata.Tests;
 public class RenditionRegressionTests
 {
     [Fact]
+    public async Task LegacyManifestUsesDecimalRecindexAndReportsBadValues()
+    {
+        var markup = "<img recindex=00010><img recindex=0><img recindex=1>"u8.ToArray();
+        using var stream = new MemoryStream(Book(Header(6, (uint)markup.Length), markup));
+        using var metadata = new MobiMetadata();
+        await metadata.ReadMetadataAsync(stream);
+        var manifest = await metadata.ReadDocumentManifestAsync();
+        var images = Assert.Single(manifest.Documents).Images;
+        Assert.Equal(new uint[] { 9, 0 }, images.Select(image => image.ResourceIndex));
+        Assert.All(images, image => Assert.Equal(ImageSource.Legacy, image.Source));
+        Assert.Equal(DiagnosticCode.InvalidReference, Assert.Single(manifest.Diagnostics).Code);
+    }
+
+    [Fact]
+    public async Task FdstCanExtendPastDeclaredMarkupWithoutChangingRawText()
+    {
+        using var stream = new MemoryStream(Book(Header(8, 3), "abcCSS"u8.ToArray()));
+        using var metadata = new MobiMetadata();
+        await metadata.ReadMetadataAsync(stream);
+        Assert.Equal("abc", await metadata.TextContent!.ExtractTextAsync());
+        var bytes = await metadata.TextContent.ExtractBytesAsync(default, 6);
+        Assert.Equal("abcCSS"u8.ToArray(), bytes.ToArray());
+    }
+
+    [Fact]
     public async Task DualMobiSelectsSecondHeaderTextWithShortReads()
     {
         using var stream = new ShortReadStream(Book(
@@ -74,6 +99,12 @@ public class RenditionRegressionTests
         Assert.Equal(2, metadata.Images.Count);
         Assert.Equal(image, await metadata.GetImageBytesAsync(0));
         Assert.Equal(secondImage, await metadata.GetImageBytesAsync(1));
+        await metadata.LoadResourceDirectoryAsync();
+        using var selected = await metadata.OpenResourceImageStreamAsync(1);
+        Assert.NotNull(selected);
+        var buffer = new byte[secondImage.Length];
+        await selected!.ReadExactlyAsync(buffer);
+        Assert.Equal(secondImage, buffer);
     }
 
     [Fact]

@@ -38,26 +38,45 @@ public class KF8Parser
         _recordBase = recordBase;
     }
 
-    public async Task ParseAsync()
+    internal IReadOnlyList<Kf8Document> ReconstructDocuments(ReadOnlyMemory<byte> text, CancellationToken cancellationToken)
     {
-        _skeletons = null; _chunks = null; _fdst = null; _ncx = null;
+        var builder = new Kf8DocumentBuilder(MobiEncoding.GetEncoding(_mobiHeader.TextEncoding));
+        return builder.Build(text, Skeletons ?? [], Chunks ?? [], Fdst?.FirstOrDefault(), cancellationToken);
+    }
+
+    internal bool DocumentIndexesLoaded { get; private set; }
+
+    internal async Task ParseDocumentIndexesAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        DocumentIndexesLoaded = false;
+        _skeletons = null; _chunks = null; _fdst = null;
         if (IsKf8)
         {
             if (Present(_mobiHeader.SkeletonIndex))
             {
-                var index = await ReadIndexAsync(_mobiHeader.SkeletonIndex).ConfigureAwait(false);
+                var index = await ReadIndexAsync(_mobiHeader.SkeletonIndex, cancellationToken).ConfigureAwait(false);
                 _skeletons = index.Entries.Select((e, i) => new SkeletonEntry { FileNumber = (uint)i, Name = e.Name, DivCount = Required(e, 1), StartPosition = Required(e, 6), Length = Required(e, 6, 1) }).ToList();
             }
             if (Present(_mobiHeader.FragmentIndex))
             {
-                var index = await ReadIndexAsync(_mobiHeader.FragmentIndex).ConfigureAwait(false);
+                var index = await ReadIndexAsync(_mobiHeader.FragmentIndex, cancellationToken).ConfigureAwait(false);
                 _chunks = index.Entries.Select(e => new ChunkEntry { InsertPosition = ParsePosition(e.Name), FileNumber = Required(e, 3), SequenceNumber = Required(e, 4), StartPosition = Required(e, 6), Length = Required(e, 6, 1), TocText = StringAt(index, Required(e, 2)) }).ToList();
             }
-            if (Present(_mobiHeader.FdstIndex)) _fdst = await ReadFdstAsync(_mobiHeader.FdstIndex).ConfigureAwait(false);
+            if (Present(_mobiHeader.FdstIndex)) _fdst = await ReadFdstAsync(_mobiHeader.FdstIndex, cancellationToken).ConfigureAwait(false);
         }
+        DocumentIndexesLoaded = true;
+    }
+
+    public Task ParseAsync() => ParseAsync(default);
+
+    public async Task ParseAsync(CancellationToken cancellationToken)
+    {
+        _ncx = null;
+        await ParseDocumentIndexesAsync(cancellationToken).ConfigureAwait(false);
         if (Present(_mobiHeader.NcxIndex))
         {
-            var index = await ReadIndexAsync(_mobiHeader.NcxIndex).ConfigureAwait(false);
+            var index = await ReadIndexAsync(_mobiHeader.NcxIndex, cancellationToken).ConfigureAwait(false);
             var entries = index.Entries.Select(e => new NcxEntry { ParentIndex = e.Tags.ContainsKey(21) ? Required(e, 21) : null, Level = Optional(e, 4), Offset = Optional(e, 1), Length = Optional(e, 2), Title = StringAt(index, Required(e, 3)), FragmentNumber = e.Tags.ContainsKey(6) ? Required(e, 6) : null, FragmentOffset = e.Tags.ContainsKey(6) ? Required(e, 6, 1) : null }).ToList();
             NcxNavigation.ResolveParents(entries);
             _ncx = entries;
@@ -65,16 +84,16 @@ public class KF8Parser
     }
 
     private static bool Present(uint index) => index != uint.MaxValue && index != 0;
-    private static MobiMetadataException Invalid(string message) => new("Invalid MOBI index: " + message);
+    private static MobiMetadataException Invalid(string message) => new("Invalid MOBI index: " + message, DiagnosticCode.InvalidIndex);
     private static uint ParsePosition(string name) => uint.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out var result) ? result : throw Invalid("Non-numeric fragment position");
     private static uint Required(IndexEntry e, byte tag, int position = 0) => e.Tags.TryGetValue(tag, out var values) && position < values.Count ? values[position] : throw Invalid($"Missing tag {tag}");
     private static uint Optional(IndexEntry e, byte tag) => e.Tags.TryGetValue(tag, out var values) && values.Count > 0 ? values[0] : 0;
     private static string StringAt(IndexData index, uint offset) => index.Strings.TryGetValue(offset, out var text) ? text : throw Invalid("CNCX string offset outside string table");
-    private Task<byte[]> ReadRecordAsync(uint index)
+    private Task<byte[]> ReadRecordAsync(uint index, CancellationToken cancellationToken)
     {
         long absolute = (long)_recordBase + index;
         if (absolute >= _records.Length) throw Invalid("Record index outside container");
-        return StreamAccess.ReadRecordAsync(_stream, _records, (int)absolute, MaxIndexBytes);
+        return StreamAccess.ReadRecordAsync(_stream, _records, (int)absolute, MaxIndexBytes, cancellationToken);
     }
     private static uint U32(byte[] data, int offset)
     {
@@ -97,9 +116,9 @@ public class KF8Parser
         if (length < 56) throw Invalid("Short INDX header");
         return length;
     }
-    private async Task<IndexData> ReadIndexAsync(uint first)
+    private async Task<IndexData> ReadIndexAsync(uint first, CancellationToken cancellationToken)
     {
-        var meta = await ReadRecordAsync(first).ConfigureAwait(false);
+        var meta = await ReadRecordAsync(first, cancellationToken).ConfigureAwait(false);
         int headerLength = Header(meta);
         int recordCount = Size(U32(meta, 24), _records.Length);
         int stringCount = Size(U32(meta, 52), _records.Length);
@@ -117,7 +136,7 @@ public class KF8Parser
         long bytes = meta.Length;
         for (int r = 0; r < recordCount; r++)
         {
-            var data = await ReadRecordAsync(checked(first + 1u + (uint)r)).ConfigureAwait(false);
+            var data = await ReadRecordAsync(checked(first + 1u + (uint)r), cancellationToken).ConfigureAwait(false);
             bytes += data.Length;
             if (bytes > MaxIndexBytes) throw Invalid("Index exceeds byte budget");
             int head = Header(data);
@@ -127,6 +146,7 @@ public class KF8Parser
             if (count > MaxIndexEntries - result.Entries.Count) throw Invalid("Too many index entries");
             for (int i = 0; i < count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int start = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(idxt + 4 + i * 2));
                 int end = i + 1 == count ? idxt : BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(idxt + 6 + i * 2));
                 if (start < head || end <= start || end > idxt) throw Invalid("Invalid IDXT entry bounds");
@@ -139,7 +159,7 @@ public class KF8Parser
         }
         for (int r = 0; r < stringCount; r++)
         {
-            var data = await ReadRecordAsync(checked(first + 1u + (uint)recordCount + (uint)r)).ConfigureAwait(false);
+            var data = await ReadRecordAsync(checked(first + 1u + (uint)recordCount + (uint)r), cancellationToken).ConfigureAwait(false);
             bytes += data.Length;
             if (bytes > MaxIndexBytes || data.Length > 65536) throw Invalid("CNCX exceeds byte budget");
             int p = 0;
@@ -212,9 +232,9 @@ public class KF8Parser
         if (code == 1252) return MobiEncoding.GetEncoding(1252);
         throw new NotSupportedException($"Unsupported INDX encoding {code}");
     }
-    private async Task<List<FdstEntry>> ReadFdstAsync(uint index)
+    private async Task<List<FdstEntry>> ReadFdstAsync(uint index, CancellationToken cancellationToken)
     {
-        var data = await ReadRecordAsync(index).ConfigureAwait(false);
+        var data = await ReadRecordAsync(index, cancellationToken).ConfigureAwait(false);
         Signature(data, 0, "FDST");
         int start = Size(U32(data, 4), data.Length);
         if (start < 12) throw Invalid("Invalid FDST header");
