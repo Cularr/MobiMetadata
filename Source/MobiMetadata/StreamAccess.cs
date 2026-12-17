@@ -19,22 +19,23 @@ internal static class StreamAccess
             throw new MobiMetadataException("Record range is outside the stream.");
     }
 
-    internal static async Task ReadExactlyAtAsync(Stream stream, long offset, Memory<byte> buffer)
+    internal static async Task ReadExactlyAtAsync(Stream stream, long offset, Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         var gate = GetLock(stream);
-        await gate.WaitAsync().ConfigureAwait(false);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ValidateRange(stream, offset, buffer.Length);
             stream.Position = offset;
-            await stream.ReadExactlyAsync(buffer).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
         finally { gate.Release(); }
     }
 
     internal static async Task<byte[]> ReadRecordAsync(Stream stream, PDBRecordInfo[] records, int index,
-        int maxLength = MaxRecordLength)
+        int maxLength = MaxRecordLength, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if ((uint)index >= records.Length)
             throw new MobiMetadataException("Record index is outside the directory.");
         long start = records[index].DataOffset;
@@ -43,7 +44,7 @@ internal static class StreamAccess
         if (end - start > maxLength)
             throw new MobiMetadataException("Record exceeds the supported allocation limit.");
         var data = new byte[(int)(end - start)];
-        await ReadExactlyAtAsync(stream, start, data).ConfigureAwait(false);
+        await ReadExactlyAtAsync(stream, start, data, cancellationToken).ConfigureAwait(false);
         return data;
     }
 }

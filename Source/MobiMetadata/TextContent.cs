@@ -41,42 +41,54 @@ public class TextContent
     public uint TextLength { get; }
     public ushort RecordCount { get; }
 
-    public async Task InitializeHuffCdicAsync()
+    public Task InitializeHuffCdicAsync() => InitializeHuffCdicAsync(default);
+
+    public async Task InitializeHuffCdicAsync(CancellationToken cancellationToken)
     {
         if (_compression != PalmDOCHead.CompressionHuffCdic) return;
         var offset = (long)_firstTextRecord - 1 + _huffmanRecordOffset;
         if (offset < 0 || offset > uint.MaxValue) throw new MobiMetadataException("Invalid HUFF record offset");
         var decoder = new HuffCdicDecompressor();
-        await decoder.ReadRecordsAsync(_stream, _records, (uint)offset, _huffmanRecordCount).ConfigureAwait(false);
+        await decoder.ReadRecordsAsync(_stream, _records, (uint)offset, _huffmanRecordCount, cancellationToken).ConfigureAwait(false);
         _huffCdic = decoder;
     }
 
-    public async Task<string> ExtractTextAsync()
+    public Task<string> ExtractTextAsync() => ExtractTextAsync(default);
+
+    public async Task<string> ExtractTextAsync(CancellationToken cancellationToken)
     {
-        if (_encryptionType != 0) throw new MobiMetadataException("Encrypted MOBI text is not supported");
-        if (TextLength > MaximumTextBytes) throw new MobiMetadataException("Text extraction size limit exceeded");
+        var bytes = await ExtractBytesAsync(cancellationToken).ConfigureAwait(false);
+        return MobiEncoding.GetEncoding(_textEncoding).GetString(bytes.Span);
+    }
+
+    internal async Task<ReadOnlyMemory<byte>> ExtractBytesAsync(CancellationToken cancellationToken, uint flowEnd = 0)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_encryptionType != 0) throw new MobiMetadataException("Encrypted MOBI text is not supported", DiagnosticCode.UnsupportedText);
+        if (TextLength > MaximumTextBytes) throw new MobiMetadataException("Text extraction size limit exceeded", DiagnosticCode.LimitExceeded);
+        var limit = Math.Max(TextLength, Math.Min(flowEnd, MaximumTextBytes));
         if (_firstTextRecord < 0 || _firstTextRecord > _records.Length || RecordCount > _records.Length - _firstTextRecord)
             throw new MobiMetadataException("Invalid text record range");
         if (_recordSize == 0 && RecordCount != 0) throw new MobiMetadataException("Invalid text record size");
         if (_compression == PalmDOCHead.CompressionHuffCdic && _huffCdic == null)
-            await InitializeHuffCdicAsync().ConfigureAwait(false);
+            await InitializeHuffCdicAsync(cancellationToken).ConfigureAwait(false);
 
         // One budget covers the entire extraction, including recursive dictionary expansion.
         long remainingHuffmanWork = 16_000_000L;
         using var output = new MemoryStream((int)Math.Min(TextLength, 65536));
         for (var i = 0; i < RecordCount; i++)
         {
-            var record = await StreamAccess.ReadRecordAsync(_stream, _records, _firstTextRecord + i).ConfigureAwait(false);
+            var record = await StreamAccess.ReadRecordAsync(_stream, _records, _firstTextRecord + i, cancellationToken: cancellationToken).ConfigureAwait(false);
             var payloadLength = GetPayloadLength(record, _extraDataFlags);
             var data = _compression switch
             {
                 PalmDOCHead.CompressionNone => record.AsSpan(0, payloadLength).ToArray(),
                 PalmDOCHead.CompressionPalmDoc => PalmDocDecompressor.Decompress(record.AsSpan(0, payloadLength), _recordSize),
                 PalmDOCHead.CompressionHuffCdic => _huffCdic!.Decompress(record.AsSpan(0, payloadLength), _recordSize, ref remainingHuffmanWork),
-                _ => throw new MobiMetadataException($"Unknown compression: {_compression}")
+                _ => throw new MobiMetadataException($"Unknown compression: {_compression}", DiagnosticCode.UnsupportedText)
             };
             if (data.Length > _recordSize) throw new MobiMetadataException("Text record exceeds declared size");
-            var remaining = (int)(TextLength - output.Length);
+            var remaining = (int)(limit - output.Length);
             if (data.Length > remaining && i != RecordCount - 1)
                 throw new MobiMetadataException("Text exceeds declared length before final record");
             var written = Math.Min(data.Length, remaining);
@@ -84,8 +96,8 @@ public class TextContent
             // Earn further work only from actual output, never from an untrusted length claim.
             remainingHuffmanWork += 4L * written;
         }
-        if (output.Length != TextLength) throw new MobiMetadataException("Text is shorter than its declared length");
-        return MobiEncoding.GetEncoding(_textEncoding).GetString(output.GetBuffer(), 0, (int)output.Length);
+        if (output.Length < TextLength) throw new MobiMetadataException("Text is shorter than its declared length", DiagnosticCode.InvalidText);
+        return output.GetBuffer().AsMemory(0, (int)output.Length);
     }
 
     private static int GetPayloadLength(ReadOnlySpan<byte> record, ushort flags)

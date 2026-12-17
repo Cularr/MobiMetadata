@@ -11,13 +11,16 @@ public class HuffCdicDecompressor
     private bool _initialized;
     private record Phrase(ReadOnlyMemory<byte> Bytes, bool Literal);
 
-    public async Task ReadRecordsAsync(Stream stream, PDBRecordInfo[] records, uint huffOffset, uint huffCount)
+    public Task ReadRecordsAsync(Stream stream, PDBRecordInfo[] records, uint huffOffset, uint huffCount) =>
+        ReadRecordsAsync(stream, records, huffOffset, huffCount, default);
+
+    public async Task ReadRecordsAsync(Stream stream, PDBRecordInfo[] records, uint huffOffset, uint huffCount, CancellationToken cancellationToken)
     {
         _initialized = false;
         _phrases.Clear();
         if (huffCount < 2 || huffOffset >= records.Length || huffCount > records.Length - huffOffset)
             throw new MobiMetadataException("Invalid HUFF/CDIC record range");
-        var header = await StreamAccess.ReadRecordAsync(stream, records, (int)huffOffset).ConfigureAwait(false);
+        var header = await StreamAccess.ReadRecordAsync(stream, records, (int)huffOffset, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (header.Length < 24 || !header.AsSpan(0, 4).SequenceEqual("HUFF"u8) || U32(header, 4) != 24)
             throw new MobiMetadataException("Invalid HUFF header");
         var prefixOffset = U32(header, 8);
@@ -37,7 +40,7 @@ public class HuffCdicDecompressor
         long dictionaryBytes = 0;
         for (var record = 1; record < huffCount; record++)
         {
-            var data = await StreamAccess.ReadRecordAsync(stream, records, (int)huffOffset + record).ConfigureAwait(false);
+            var data = await StreamAccess.ReadRecordAsync(stream, records, (int)huffOffset + record, cancellationToken: cancellationToken).ConfigureAwait(false);
             dictionaryBytes += data.Length;
             if (dictionaryBytes > MaximumBytes) throw new MobiMetadataException("CDIC dictionary size limit exceeded");
             if (data.Length < 16 || !data.AsSpan(0, 4).SequenceEqual("CDIC"u8) || U32(data, 4) != 16)

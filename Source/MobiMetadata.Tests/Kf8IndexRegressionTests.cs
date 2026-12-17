@@ -7,6 +7,34 @@ namespace MobiMetadata.Tests;
 public class Kf8IndexRegressionTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     [Fact]
+    public void InsertsInsidePreviousFragmentWithBoundedCopying()
+    {
+        var builder = new Kf8DocumentBuilder(Encoding.UTF8);
+        SkeletonEntry[] skeletons = [new() { Length = 2, DivCount = 2 }];
+        ChunkEntry[] chunks = [new() { InsertPosition = 1, Length = 2 }, new() { InsertPosition = 2, Length = 1 }];
+        Assert.Equal("[abc]", Assert.Single(builder.Build("[]acb"u8.ToArray(), skeletons, chunks, null)).Markup);
+        skeletons[0].DivCount = 20;
+        var repeats = Enumerable.Range(0, 20).Select(_ => new ChunkEntry { Length = 1 }).ToArray();
+        Assert.Equal(DiagnosticCode.LimitExceeded, Assert.Throws<MobiMetadataException>(() => builder.Build(new byte[22], skeletons, repeats, null)).Code);
+    }
+
+    [Fact]
+    public void ReconstructsUtf8FragmentsInBodyOrderWithinMarkupFlow()
+    {
+        var builder = new Kf8DocumentBuilder(Encoding.UTF8);
+        var text = Encoding.UTF8.GetBytes("abc<body>|</body>é猫css");
+        SkeletonEntry[] skeletons = [new() { Length = 3 }, new() { FileNumber = 1, StartPosition = 3, Length = 14, DivCount = 2 }];
+        ChunkEntry[] chunks = [new() { FileNumber = 1, InsertPosition = 9, Length = 2 },
+            new() { FileNumber = 1, InsertPosition = 12, Length = 3, StartPosition = 2 }];
+        var documents = builder.Build(text, skeletons, chunks, new FdstEntry(0, 0, 22));
+        Assert.Equal("abc", documents[0].Markup);
+        Assert.Equal("<body>é|猫</body>", documents[1].Markup);
+        Assert.Throws<MobiMetadataException>(() => builder.Build(text, skeletons, chunks, new FdstEntry(0, 0, 21)));
+        chunks[1].InsertPosition = uint.MaxValue;
+        Assert.Throws<MobiMetadataException>(() => builder.Build(text, skeletons, chunks, null));
+    }
+
+    [Fact]
     public async Task ReadsNcxTagsAndCncxWithRenditionBase()
     {
         var meta = Header(224, 1); Put(meta, 52, 1);
@@ -51,16 +79,19 @@ public class Kf8IndexRegressionTests(Xunit.Abstractions.ITestOutputHelper output
     [Fact]
     public async Task AvailableLocalKf8BooksHaveDecodedSkeletons()
     {
-        foreach (var name in LocalSampleFileTests.Azw3Files)
+        foreach (var name in LocalSampleFileTests.Azw3Files.Concat(TestFileDownloader.TestFiles.Keys.Where(name => name.EndsWith("_kf8.mobi"))))
         {
             var path = Path.Combine(AppContext.BaseDirectory, "TestFiles", name);
             if (!File.Exists(path)) continue;
             using var stream = File.OpenRead(path);
             var book = new MobiMetadata();
             await book.ReadMetadataAsync(stream);
+            var documents = await book.ExtractKf8DocumentsAsync();
             await book.ParseKf8Async();
             Assert.NotNull(book.Kf8Parser);
             Assert.NotEmpty(book.Kf8Parser.Skeletons!);
+            Assert.Equal(book.Kf8Parser.Skeletons!.Count, documents.Count);
+            Assert.Contains(documents, document => document.Markup.Contains("<body"));
             output.WriteLine($"{name}: skeletons={book.Kf8Parser.Skeletons?.Count}, chunks={book.Kf8Parser.Chunks?.Count}, navigation={book.Kf8Parser.Ncx?.Count}");
         }
     }

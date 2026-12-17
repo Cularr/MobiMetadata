@@ -29,7 +29,7 @@ public class PageRecord
     }
 
     public int Size => _length;
-    internal uint ResourceIndex { get; set; }
+    public uint ResourceIndex { get; internal init; }
     protected int DataLength => _length;
 
     public bool IsCresPlaceholder => _dataOffset == 12 && _length == 4;
@@ -39,12 +39,14 @@ public class PageRecord
     public async Task<bool> IsFontAsync() => await MatchSignatureAsync(FONT).ConfigureAwait(false);
     public async Task<bool> IsKindleEmbedAsync() => await MatchSignatureAsync(KindleEmbed).ConfigureAwait(false);
 
-    public async Task<RescRecord?> GetRescRecordAsync()
+    public Task<RescRecord?> GetRescRecordAsync() => GetRescRecordAsync(default);
+
+    internal async Task<RescRecord?> GetRescRecordAsync(CancellationToken cancellationToken)
     {
-        if (!await MatchSignatureAsync(RESC).ConfigureAwait(false))
+        if (_length < 4 || !(await ReadAtAsync(_position, 4, cancellationToken).ConfigureAwait(false)).AsSpan().SequenceEqual(RESC))
             return null;
 
-        return new RescRecord(_stream, _position, (uint)_length, _semaphore);
+        return AsResc();
     }
 
     public async Task<bool> IsStructuralAsync()
@@ -65,7 +67,25 @@ public class PageRecord
         return IsImageSignature(prefix);
     }
 
-    private static bool IsImageSignature(ReadOnlySpan<byte> bytes) =>
+    internal Task<byte[]> ReadPrefixAsync(CancellationToken cancellationToken) =>
+        ReadAtAsync(_position, Math.Min(_length, 24), cancellationToken);
+
+    internal ValueTask<bool> MatchesImagePayloadAsync(byte[] prefix) => _dataOffset > 12
+        ? new(IsImageAsync()) : new(prefix.Length > _dataOffset && IsImageSignature(prefix.AsSpan(_dataOffset)));
+
+    internal RescRecord AsResc() => new(_stream, _position, (uint)_length, _semaphore) { ResourceIndex = ResourceIndex };
+
+    internal async Task<Stream?> TryOpenImageAsync(bool hd, CancellationToken cancellationToken)
+    {
+        var prefix = await ReadPrefixAsync(cancellationToken).ConfigureAwait(false);
+        var cres = prefix.AsSpan().StartsWith(CRES);
+        if (hd && !cres) return null;
+        var offset = cres ? 12 : 0;
+        if (prefix.Length <= offset || !IsImageSignature(prefix.AsSpan(offset))) return null;
+        return new SubStream(_stream, _position + offset, _length - offset);
+    }
+
+    internal static bool IsImageSignature(ReadOnlySpan<byte> bytes) =>
         bytes.StartsWith(new byte[] { 0xff, 0xd8, 0xff }) ||
         bytes.StartsWith(new byte[] { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a }) ||
         bytes.StartsWith("GIF87a"u8) || bytes.StartsWith("GIF89a"u8) || bytes.StartsWith("BM"u8) ||
@@ -85,16 +105,16 @@ public class PageRecord
         ResourceIndex = ResourceIndex
     };
 
-    internal async Task<bool> IsImageContainerAsync()
+    internal async Task<bool> IsImageContainerAsync(CancellationToken cancellationToken = default)
     {
         if (_length < 60) return false;
-        var prefix = await ReadDataAsync(48, 12).ConfigureAwait(false);
+        var prefix = await ReadDataAsync(48, 12, cancellationToken).ConfigureAwait(false);
         if (!prefix.Span[..4].SequenceEqual("EXTH"u8)) return false;
         var length = Converter.ToUInt32(prefix.Span.Slice(4, 4));
         if (length < 12 || length > 16 * 1024 * 1024 || length > _length - 48)
             throw new MobiMetadataException("Invalid inline container EXTH length.");
-        var bytes = await ReadDataAsync(48, (int)length).ConfigureAwait(false);
-        using var stream = new MemoryStream(bytes.ToArray(), writable: false);
+        var bytes = await ReadAtAsync(_position + 48, (int)length, cancellationToken).ConfigureAwait(false);
+        using var stream = new MemoryStream(bytes, writable: false);
         var exth = new EXTHHead();
         await exth.ReadHeaderAsync(stream).ConfigureAwait(false);
         return exth.ContainerMimeType == "application/image";
@@ -119,12 +139,14 @@ public class PageRecord
         return await ReadAtAsync(_position, _length).ConfigureAwait(false);
     }
 
-    protected async Task<Memory<byte>> ReadDataAsync(int offset, int length)
+    protected Task<Memory<byte>> ReadDataAsync(int offset, int length) => ReadDataAsync(offset, length, default);
+
+    protected async Task<Memory<byte>> ReadDataAsync(int offset, int length, CancellationToken cancellationToken)
     {
         if (offset < 0 || offset > _length || length < 0 || length > _length - offset)
             throw new MobiMetadataException("Requested data exceeds its record.");
         ValidateAllocation(length);
-        return await ReadAtAsync(_position + offset, length).ConfigureAwait(false);
+        return await ReadAtAsync(_position + offset, length, cancellationToken).ConfigureAwait(false);
     }
 
     public byte[] GetImageBytes()
@@ -157,14 +179,14 @@ public class PageRecord
         }
     }
 
-    private async Task<byte[]> ReadAtAsync(long position, int length)
+    private async Task<byte[]> ReadAtAsync(long position, int length, CancellationToken cancellationToken = default)
     {
         var buffer = new byte[length];
-        await _semaphore.WaitAsync().ConfigureAwait(false);
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             _stream.Position = position;
-            await _stream.ReadExactlyAsync(buffer).ConfigureAwait(false);
+            await _stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
             return buffer;
         }
         finally

@@ -19,6 +19,46 @@ public class ComicMetadataTests : IAsyncLifetime
     public Task DisposeAsync() => Task.CompletedTask;
 
     [SkippableFact]
+    public async Task Comic_ReferencesResolveWithoutImageEnumeration()
+    {
+        if (!File.Exists(_comicPath)) throw new Xunit.SkipException("Set MOBI_TEST_COMIC to a manga file.");
+        using var stream = File.OpenRead(_comicPath);
+        using var book = new MobiMetadata();
+        await book.ReadMetadataAsync(stream);
+        var manifest = await book.ReadDocumentManifestAsync();
+        var images = manifest.Documents.SelectMany(document => document.Images).ToList();
+        var primary = images.Where(image => !image.IsMagnificationTarget).ToList();
+        _output.WriteLine($"Docs: {manifest.Documents.Count}, spine: {manifest.Documents.Count(doc => doc.SpineItem != null)}, primary: {primary.Count}, panel: {images.Count - primary.Count}, unique: {primary.DistinctBy(image => image.ResourceIndex).Count()}, text: {manifest.Documents.Count(doc => doc.HasBodyText)}");
+        foreach (var warning in manifest.Diagnostics.Take(5)) _output.WriteLine(warning.ToString());
+        Assert.NotEmpty(primary);
+        if (book.MobiHeader.UniqueId == 196268415 && book.PdbHeader.NumRecords == 401)
+        {
+            Assert.Empty(manifest.Diagnostics);
+            Assert.Equal("rtl", manifest.ReadingDirection);
+            Assert.Equal(193, manifest.Documents.Count);
+            Assert.Equal(768, images.Count - primary.Count);
+            Assert.Equal(193, primary.DistinctBy(image => image.ResourceIndex).Count());
+            Assert.All(manifest.Documents, document =>
+            {
+                Assert.NotNull(document.SpineItem);
+                Assert.True(document.IsFixedLayout);
+                Assert.NotNull(document.Viewport);
+                Assert.False(document.HasBodyText);
+                Assert.Single(document.Images.Where(image => !image.IsMagnificationTarget));
+            });
+        }
+        Assert.Empty(book.Images);
+        await book.LoadResourceDirectoryAsync();
+        foreach (var image in new[] { primary.First(), primary[primary.Count / 2], primary.Last() })
+        {
+            using var sample = await book.OpenResourceImageStreamAsync(image.ResourceIndex);
+            Assert.NotNull(sample);
+            var info = await SixLabors.ImageSharp.Image.IdentifyAsync(sample!);
+            Assert.Equal(new ImageDimensions(info.Width, info.Height), await book.GetResourceImageDimensionsAsync(image.ResourceIndex));
+        }
+    }
+
+    [SkippableFact]
     public async Task Comic_ExploreAllMetadata()
     {
         if (!File.Exists(_comicPath))

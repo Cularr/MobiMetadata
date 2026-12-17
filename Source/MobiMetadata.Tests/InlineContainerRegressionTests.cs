@@ -41,6 +41,10 @@ public class InlineContainerRegressionTests
             await pages.AnalyzeAsync();
             Assert.Single(pages.Images);
             Assert.Equal(image, await pages.GetImageBytesAsync(0));
+            var directory = new ResourceDirectory(stream, records, 0, [(0, ushort.MaxValue)]);
+            using var direct = await directory.GetResource(0)!.TryOpenImageAsync(false, default);
+            Assert.NotNull(direct);
+            Assert.Equal(image.Length, direct!.Length);
         }
     }
 

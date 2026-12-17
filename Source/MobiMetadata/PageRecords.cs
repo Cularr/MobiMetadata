@@ -22,22 +22,12 @@ public class PageRecords
 
     internal PageRecords(Stream stream, PDBRecordInfo[] pdbRecords, int dataOffset,
         (uint First, ushort Last)[] ranges, uint coverOffset, uint thumbOffset)
+        : this(new ResourceDirectory(stream, pdbRecords, dataOffset, ranges), coverOffset, thumbOffset) { }
+
+    internal PageRecords(ResourceDirectory directory, uint coverOffset, uint thumbOffset)
     {
-        uint resourceIndex = 0;
-        foreach (var range in ranges)
-        for (var i = (long)range.First; i <= Math.Min((int)range.Last, pdbRecords.Length - 1); i++)
+        for (uint index = 0; directory.GetResource(index) is { } record; index++)
         {
-            long start = pdbRecords[i].DataOffset;
-            long end = i + 1 < pdbRecords.Length ? pdbRecords[i + 1].DataOffset : stream.Length;
-            StreamAccess.ValidateRange(stream, start, end - start);
-            // Short structural records in an HD container have no CRES payload header.
-            var payloadOffset = dataOffset;
-            if (dataOffset != 0 && end - start < dataOffset && end - start != 4)
-                payloadOffset = 0;
-            var record = new PageRecord(stream, start, checked((uint)(end - start)), payloadOffset)
-            {
-                ResourceIndex = resourceIndex++
-            };
             if (coverOffset != uint.MaxValue && record.ResourceIndex == coverOffset) Cover = record;
             if (thumbOffset != uint.MaxValue && record.ResourceIndex == thumbOffset) Thumbnail = record;
             _records.Add(record);
@@ -49,7 +39,7 @@ public class PageRecords
     // Keep placeholders and pair by resource index, before filtering fonts.
     public Task AnalyzeHdAsync() => AnalyzeRecordsAsync(true);
 
-    private async Task AnalyzeRecordsAsync(bool hd)
+    internal async Task AnalyzeRecordsAsync(bool hd, CancellationToken cancellationToken = default)
     {
         _images.Clear();
         _rest.Clear();
@@ -60,22 +50,26 @@ public class PageRecords
         bool? imageContainer = null;
         foreach (var rawRecord in _records)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var record = rawRecord;
             bool usable = false;
-            if (!hd && await record.MatchSignatureAsync("CONT"u8.ToArray()).ConfigureAwait(false))
+            var prefix = await record.ReadPrefixAsync(cancellationToken).ConfigureAwait(false);
+            var cres = prefix.AsSpan().StartsWith("CRES"u8);
+            if (!hd && prefix.AsSpan().StartsWith("CONT"u8))
             {
-                imageContainer = record.Size == 12 && await record.MatchSignatureAsync("CONTBOUNDARY"u8.ToArray()).ConfigureAwait(false)
-                    ? null : await record.IsImageContainerAsync().ConfigureAwait(false);
+                imageContainer = prefix.AsSpan().SequenceEqual("CONTBOUNDARY"u8)
+                    ? null : await record.IsImageContainerAsync(cancellationToken).ConfigureAwait(false);
             }
             else if (!hd && imageContainer.HasValue)
             {
-                if (imageContainer.Value && record.Size >= 12 && await record.IsCresAsync().ConfigureAwait(false))
+                if (imageContainer.Value && record.Size >= 12 && cres)
                 {
                     record = record.WithPayloadOffset(12);
-                    usable = await record.IsImageAsync().ConfigureAwait(false);
+                    usable = PageRecord.IsImageSignature(prefix.AsSpan(12));
                 }
             }
-            else usable = await IsUsableImageAsync(record, hd).ConfigureAwait(false);
+            else if (hd) usable = cres && (record.IsCresPlaceholder || await record.MatchesImagePayloadAsync(prefix).ConfigureAwait(false));
+            else usable = await record.MatchesImagePayloadAsync(prefix).ConfigureAwait(false);
 
             bool isCover = Cover?.ResourceIndex == record.ResourceIndex;
             bool isThumbnail = Thumbnail?.ResourceIndex == record.ResourceIndex;
@@ -86,25 +80,19 @@ public class PageRecords
                 if (isThumbnail) Thumbnail = record;
                 continue;
             }
-            var resc = await record.GetRescRecordAsync().ConfigureAwait(false);
-            if (resc != null)
+            if (prefix.AsSpan().StartsWith("RESC"u8))
             {
-                await resc.ParseAsync().ConfigureAwait(false);
+                var resc = record.AsResc();
+                await resc.ParseAsync(cancellationToken).ConfigureAwait(false);
                 Resc = resc;
                 _rest.Add(record);
             }
-            else if (await record.IsFontAsync().ConfigureAwait(false)) _fonts.Add(record);
-            else if (await record.IsDatpAsync().ConfigureAwait(false)) Datp = record;
-            else if (await record.IsKindleEmbedAsync().ConfigureAwait(false)) KindleEmbed = record;
+            else if (prefix.AsSpan().StartsWith("FONT"u8)) _fonts.Add(record);
+            else if (prefix.AsSpan().StartsWith("DATP"u8)) Datp = record;
+            else if (prefix.AsSpan().StartsWith("kindle:embed"u8)) KindleEmbed = record;
             else if (usable) _images.Add(record);
             else _rest.Add(record);
         }
-    }
-
-    private static async Task<bool> IsUsableImageAsync(PageRecord record, bool hd)
-    {
-        if (hd && !await record.IsCresAsync().ConfigureAwait(false)) return false;
-        return (hd && record.IsCresPlaceholder) || await record.IsImageAsync().ConfigureAwait(false);
     }
 
     public int PageCount => _images.Count;

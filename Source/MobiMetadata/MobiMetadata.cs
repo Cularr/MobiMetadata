@@ -1,6 +1,6 @@
 namespace MobiMetadata;
 
-public class MobiMetadata : IDisposable
+public partial class MobiMetadata : IDisposable
 {
     private const int SdDataOffset = 0;
     private const int HdDataOffset = 12; // Skip CRES + 12-byte header
@@ -15,6 +15,7 @@ public class MobiMetadata : IDisposable
     private volatile bool _isInitialized;
     private int _kf8RecordBase;
     private uint _kf8FirstImageIndex = uint.MaxValue;
+    private MobiHead? _activeHeader;
     private bool _disposed;
 
     public PDBHead PdbHeader => _pdbHeader;
@@ -29,6 +30,8 @@ public class MobiMetadata : IDisposable
     public Azw6Head? Azw6Header { get; private set; }
 
     private List<PageRecord> _images = [];
+    private ResourceDirectory? _sdResources;
+    private ResourceDirectory? _hdResources;
     public IReadOnlyList<PageRecord> Images => _images;
     public PageRecord? Cover { get; private set; }
 
@@ -55,20 +58,24 @@ public class MobiMetadata : IDisposable
         _disposed = true;
     }
 
-    public async Task ReadMetadataAsync(Stream stream)
+    public Task ReadMetadataAsync(Stream stream) => ReadMetadataAsync(stream, default);
+
+    public async Task ReadMetadataAsync(Stream stream, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(stream);
         StreamAccess.ValidateRange(stream, 0, 0);
-        await _operationLock.WaitAsync().ConfigureAwait(false);
         var gate = StreamAccess.GetLock(stream);
-        await gate.WaitAsync().ConfigureAwait(false);
+        await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { await gate.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        catch { _operationLock.Release(); throw; }
         try
         {
             ResetState();
             _stream = stream;
             stream.Position = 0;
             await _pdbHeader.ReadHeaderAsync(stream).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_pdbHeader.SkipProperties && (_pdbHeader.TypeName != "BOOK" || _pdbHeader.CreatorName != "MOBI"))
                 throw new MobiMetadataException("Unsupported ebook container: expected BOOK/MOBI (DRM-free MOBI or AZW3).");
             _palmDocHeader.RecordEndPosition = _pdbHeader.FirstRecordEndPosition;
@@ -90,7 +97,7 @@ public class MobiMetadata : IDisposable
                     throw new MobiMetadataException("Invalid KF8 boundary record.");
                 stream.Position = records[boundary - 1].DataOffset;
                 var marker = new byte[8];
-                await stream.ReadExactlyAsync(marker).ConfigureAwait(false);
+                await stream.ReadExactlyAsync(marker, cancellationToken).ConfigureAwait(false);
                 if (!marker.AsSpan().SequenceEqual("BOUNDARY"u8))
                     throw new MobiMetadataException("Invalid KF8 boundary marker.");
                 recordBase = (int)boundary;
@@ -119,6 +126,8 @@ public class MobiMetadata : IDisposable
                 if (activeMobi.FileVersion == 8 || IsDualMobi)
                     Kf8Parser = new KF8Parser(stream, _pdbHeader.Records, activeMobi, activeMobi.ExthHeader, recordBase);
             }
+            cancellationToken.ThrowIfCancellationRequested();
+            _activeHeader = activeMobi;
             _isInitialized = true;
         }
         catch
@@ -136,6 +145,7 @@ public class MobiMetadata : IDisposable
     private void ResetState()
     {
         _isInitialized = false;
+        _activeHeader = null;
         IsDualMobi = false;
         _kf8RecordBase = 0;
         _kf8FirstImageIndex = uint.MaxValue;
@@ -150,6 +160,8 @@ public class MobiMetadata : IDisposable
 
     private void ClearImages()
     {
+        _sdResources = null;
+        _hdResources = null;
         PageRecords = null;
         HdContainer = null;
         Azw6Header = null;
@@ -157,49 +169,98 @@ public class MobiMetadata : IDisposable
         _images = [];
     }
 
-    public async Task ParseKf8Async()
+    public Task ParseKf8Async() => ParseKf8Async(default);
+
+    public async Task ParseKf8Async(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        await _operationLock.WaitAsync().ConfigureAwait(false);
+        await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             Navigation = null;
             if (Kf8Parser == null) return;
-            await Kf8Parser.ParseAsync().ConfigureAwait(false);
+            await Kf8Parser.ParseAsync(cancellationToken).ConfigureAwait(false);
             if (Kf8Parser.Ncx is { Count: > 0 }) Navigation = new NcxNavigation(Kf8Parser.Ncx);
         }
         finally { _operationLock.Release(); }
     }
 
-    public async Task LoadImagesAsync(Stream? hdStream = null)
+    public async Task<IReadOnlyList<Kf8Document>> ExtractKf8DocumentsAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _operationLock.WaitAsync().ConfigureAwait(false);
+        await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_isInitialized) throw new MobiMetadataException("Read metadata before extracting documents.");
+            if (Kf8Parser == null || TextContent == null) return [];
+            if (!Kf8Parser.DocumentIndexesLoaded) await Kf8Parser.ParseDocumentIndexesAsync(cancellationToken).ConfigureAwait(false);
+            if (Kf8Parser.Skeletons is not { Count: > 0 }) return [];
+            var bytes = await TextContent.ExtractBytesAsync(cancellationToken, Kf8Parser.Fdst?.LastOrDefault()?.EndOffset ?? 0).ConfigureAwait(false);
+            return Kf8Parser.ReconstructDocuments(bytes, cancellationToken);
+        }
+        finally { _operationLock.Release(); }
+    }
+
+    public Task LoadImagesAsync(Stream? hdStream = null) => LoadResourcesAsync(hdStream, true, default);
+
+    public Task LoadImagesAsync(Stream? hdStream, CancellationToken cancellationToken) => LoadResourcesAsync(hdStream, true, cancellationToken);
+
+    public Task LoadResourceDirectoryAsync(Stream? hdStream = null, CancellationToken cancellationToken = default) => LoadResourcesAsync(hdStream, false, cancellationToken);
+
+    private async Task LoadResourcesAsync(Stream? hdStream, bool analyze, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             EnsureInitialized();
             ClearImages();
             var exthHeader = _mobiHeader.ExthHeader;
-            var lastResource = IsDualMobi ? (ushort)(_kf8RecordBase - 2) : ushort.MaxValue;
-            (uint First, ushort Last)[] resourceRanges = IsDualMobi && _kf8FirstImageIndex != uint.MaxValue
-                ? [(_mobiHeader.FirstImageIndex, lastResource), (_kf8FirstImageIndex, ushort.MaxValue)]
-                : [(_mobiHeader.FirstImageIndex, lastResource)];
-            PageRecords = new PageRecords(
-                _stream, _pdbHeader.Records, SdDataOffset,
-                resourceRanges,
-                exthHeader?.CoverOffset ?? uint.MaxValue, exthHeader?.ThumbOffset ?? uint.MaxValue);
+            _sdResources = CreateResourceDirectory();
 
-            await PageRecords.AnalyzeAsync().ConfigureAwait(false);
-            if (hdStream != null)
-            {
-                await LoadHdContainerAsync(hdStream).ConfigureAwait(false);
-                await HdContainer!.AnalyzeHdAsync().ConfigureAwait(false);
-            }
+            if (hdStream != null) await LoadHdContainerAsync(hdStream, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!analyze) return;
+            var cover = exthHeader?.CoverOffset ?? uint.MaxValue;
+            var thumbnail = exthHeader?.ThumbOffset ?? uint.MaxValue;
+            PageRecords = new PageRecords(_sdResources, cover, thumbnail);
+            if (_hdResources != null) HdContainer = new PageRecords(_hdResources, cover, thumbnail);
+            await PageRecords.AnalyzeRecordsAsync(false, cancellationToken).ConfigureAwait(false);
+            if (HdContainer != null) await HdContainer.AnalyzeRecordsAsync(true, cancellationToken).ConfigureAwait(false);
             MergeImages();
         }
         catch { ClearImages(); throw; }
         finally { _operationLock.Release(); }
+    }
+
+    public Task<Stream?> OpenResourceImageStreamAsync(uint resourceIndex, CancellationToken cancellationToken = default) =>
+        OpenResourceImageStreamAsync(resourceIndex, true, cancellationToken);
+
+    public async Task<Stream?> OpenResourceImageStreamAsync(uint resourceIndex, bool preferHd, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_sdResources == null) throw new MobiMetadataException("Load the resource directory before opening an image.");
+            var record = _sdResources.GetResource(resourceIndex);
+            if (record == null) return null;
+            var hd = preferHd ? _hdResources?.GetResource(resourceIndex) : null;
+            if (hd is { Size: > 12 } && await hd.TryOpenImageAsync(true, cancellationToken).ConfigureAwait(false) is { } image)
+                return image;
+            return await record.TryOpenImageAsync(false, cancellationToken).ConfigureAwait(false);
+        }
+        finally { _operationLock.Release(); }
+    }
+
+    private ResourceDirectory CreateResourceDirectory()
+    {
+        var last = IsDualMobi ? (ushort)(_kf8RecordBase - 2) : ushort.MaxValue;
+        return new ResourceDirectory(_stream, _pdbHeader.Records, SdDataOffset,
+            IsDualMobi && _kf8FirstImageIndex != uint.MaxValue
+                ? [(_mobiHeader.FirstImageIndex, last), (_kf8FirstImageIndex, ushort.MaxValue)]
+                : [(_mobiHeader.FirstImageIndex, last)]);
     }
 
     private void EnsureInitialized()
@@ -215,12 +276,11 @@ public class MobiMetadata : IDisposable
 
     }
 
-    private async Task LoadHdContainerAsync(Stream hdStream)
+    private async Task LoadHdContainerAsync(Stream hdStream, CancellationToken cancellationToken)
     {
-        var exthHeader = _mobiHeader.ExthHeader;
         var hdPdb = new PDBHead();
         var gate = StreamAccess.GetLock(hdStream);
-        await gate.WaitAsync().ConfigureAwait(false);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             hdStream.Position = 0;
@@ -237,10 +297,7 @@ public class MobiMetadata : IDisposable
         }
         finally { gate.Release(); }
 
-        HdContainer = new PageRecords(
-            hdStream, hdPdb.Records, HdDataOffset,
-            1, (ushort)(hdPdb.Records.Length - 1),
-            exthHeader?.CoverOffset ?? uint.MaxValue, exthHeader?.ThumbOffset ?? uint.MaxValue);
+        _hdResources = new ResourceDirectory(hdStream, hdPdb.Records, HdDataOffset, [(1, (ushort)(hdPdb.Records.Length - 1))]);
     }
 
     private void MergeImages()

@@ -7,6 +7,71 @@ namespace MobiMetadata.Tests;
 public class ResourceRegressionTests
 {
     [Fact]
+    public async Task CancelledResourceReadReleasesBothLocks()
+    {
+        using var stream = new MemoryStream(Book(false, Jpeg(1)));
+        using var book = new MobiMetadata();
+        await book.ReadMetadataAsync(stream);
+        await book.LoadResourceDirectoryAsync();
+        using var cancellation = new CancellationTokenSource();
+        var gate = StreamAccess.GetLock(stream);
+        await gate.WaitAsync();
+        try
+        {
+            var pending = book.OpenResourceImageStreamAsync(0, cancellation.Token);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(3)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => book.ReadDocumentManifestAsync(cancellation.Token));
+        }
+        finally { gate.Release(); }
+        using var selected = await book.OpenResourceImageStreamAsync(0).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.NotNull(selected);
+    }
+
+    [Theory]
+    [InlineData("kindle:embed:0001", 0)]
+    [InlineData("kindle:embed:001a?mime=image/jpeg", 41)]
+    [InlineData("kindle:embed:0000", -1)]
+    [InlineData("kindle:embed:W", -1)]
+    [InlineData("kindle:embed:VVVVVVV", -1)]
+    [InlineData("kindle:flow:0001", -1)]
+    public void MapsEmbedToUnfilteredResourceIndex(string reference, int expected)
+    {
+        Assert.Equal(expected >= 0, reference.TryGetKindleEmbedIndex(out var index));
+        if (expected >= 0) Assert.Equal((uint)expected, index);
+    }
+
+    private sealed class GuardedStream(byte[] data) : MemoryStream(data)
+    {
+        public long Limit { get; set; } = data.Length;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Assert.True(Position + buffer.Length <= Limit, "Read an unsampled resource");
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task DirectoryAndSelectedReadsSkipUnrelatedImages()
+    {
+        var image = Jpeg(3);
+        using var stream = new GuardedStream(Book(false, image, Jpeg(4)));
+        using var book = new MobiMetadata();
+        await book.ReadMetadataAsync(stream);
+        stream.Limit = book.PdbHeader.Records[1].DataOffset;
+        await book.LoadResourceDirectoryAsync();
+        Assert.Empty(book.Images);
+        stream.Limit = book.PdbHeader.Records[2].DataOffset;
+        using var selected = await book.OpenResourceImageStreamAsync(0);
+        Assert.NotNull(selected);
+        var bytes = new byte[image.Length];
+        await selected!.ReadExactlyAsync(bytes);
+        Assert.Equal(image, bytes);
+        Assert.Null(await book.OpenResourceImageStreamAsync(uint.MaxValue));
+    }
+
+    [Fact]
     public async Task CoverOffsetZeroSelectsFirstResource()
     {
         byte[] cover = Jpeg(1), page = Jpeg(2);
@@ -103,8 +168,19 @@ public class ResourceRegressionTests
         using var hd = new MemoryStream(HdBook(Cres(hdCover), "FONT"u8.ToArray(), "CRES"u8.ToArray(), Cres(hdSecond)));
         using var book = new MobiMetadata();
         await book.ReadMetadataAsync(sd);
+        await book.LoadResourceDirectoryAsync(hd);
+        Assert.Null(await book.OpenResourceImageStreamAsync(1));
+        foreach (var (index, expected) in new[] { (0u, hdCover), (2u, sdFirst), (3u, hdSecond) })
+        {
+            using var selected = await book.OpenResourceImageStreamAsync(index);
+            Assert.NotNull(selected);
+            using var copy = new MemoryStream();
+            await selected!.CopyToAsync(copy);
+            Assert.Equal(expected, copy.ToArray());
+        }
         await book.LoadImagesAsync(hd);
         Assert.Single(book.PageRecords!.Fonts);
+        Assert.Equal(3u, book.Images[1].ResourceIndex);
         Assert.Equal(2, book.Images.Count);
         Assert.False(book.IsHdImage(0));
         Assert.True(book.IsHdImage(1));
@@ -145,13 +221,15 @@ public class ResourceRegressionTests
     public async Task HdJpegXrPayloadIsPreservedWithoutDecoding()
     {
         byte[] jxr = [0x49, 0x49, 0xbc, 0x01, 8, 0, 0, 0];
-        using var sd = new MemoryStream(Book(false, Jpeg(1)));
+        using var sd = new MemoryStream(Book(false, Convert.FromHexString("47494638396103000200")));
         using var hd = new MemoryStream(HdBook(Cres(jxr)));
         using var book = new MobiMetadata();
         await book.ReadMetadataAsync(sd);
         await book.LoadImagesAsync(hd);
         Assert.True(book.IsHdImage(0));
         Assert.Equal(jxr, await book.GetImageBytesAsync(0));
+        Assert.Null(await book.GetResourceImageDimensionsAsync(0));
+        Assert.Equal(new ImageDimensions(3, 2), await book.GetResourceImageDimensionsAsync(0, preferHd: false));
     }
 
     [Fact]
